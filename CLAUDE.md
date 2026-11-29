@@ -18,7 +18,7 @@ Android 应用（Kotlin + Jetpack Compose，单模块 `:app`），在安卓设�
 - Release 签名：`app/build.gradle.kts` 引用 `app/release-key.jks`（gitignored，仓库中不存在），密码来自环境变量 `KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`。本地无 keystore 时 `assembleRelease` 会失败——日常用 `assembleDebug`。
 - CI（`.github/workflows/build.yml`）：push `v*` tag 触发，从 secret `ANDROID_KEYSTORE_BASE64` 还原 keystore，在 Docker 镜像 `riderlty/vpoint-builder` 内执行 `gradle assembleRelease` 并发布 Release。
 - 构建环境：Gradle 8.13、AGP 8.12.2、Kotlin 2.0.21、JDK 17、compileSdk 36 / minSdk 24 / Java 11。`cmd.sh` / `Dockerfile-builder` 记录手动搭建构建环境与 Docker 构建的步骤。
-- 调试日志：`adb logcat | grep -i "vpointer\|PointerService\|MainActivity\|PortForward"`。
+- 调试日志：`adb logcat | grep -i "vpointer\|PointerService\|MainActivity\|PortForward\|DisplayManagerHelper"`（`DisplayManagerHelper` 的 `Skip non-physical display` 日志可用于排查外接屏被过滤的原因）。
 - 协议手动测试：`python3 test_tcp.py <设备IP>`（TCP 6535）、`python3 test_udp.py <设备IP>`（UDP 6534）。需真机/模拟器在局域网内，发送坐标并观察光标。
 
 ## 架构
@@ -57,7 +57,7 @@ onCreate 时一次性绑定 UDP 6533、UDP 6534、TCP 6535 三个端口，任一
 
 ### 显示器枚举（`DisplayManagerHelper.kt`）
 
-包装 `DisplayManager`，产出 `DisplayInfo`（含 `isInternal` 判断：`displayId == Display.DEFAULT_DISPLAY`），并只保留内置屏和带 `FLAG_PRESENTATION` 的屏——不能用 `Display.getType()` 排除录屏等虚拟显示器（非公开 SDK API，编译不过；虚拟屏不带 `FLAG_PRESENTATION`）。另一个陷阱：系统录屏的私有虚拟屏不进 `getDisplays()` 但 `DisplayListener.onDisplayAdded` 照常回调，故外接屏判定必须走本枚举复查，不能只看回调 displayId。`MainActivity` 和 `PointerService` 各持有一份实例。`MainActivity` 用它列显示器、选目标显示器（`EXTRA_DISPLAY_ID` 传给服务）；目标显示器被拔出时 `PointerService` 通过 `DisplayListener` 回退到内置屏。外接屏接入期间方向恒发 0，全部断开后立即上报真实旋转（判定同源：`hasExternalDisplay()`）。
+包装 `DisplayManager`，产出 `DisplayInfo`（含 `isInternal` 判断：`displayId == Display.DEFAULT_DISPLAY`），只保留内置屏和带 `FLAG_PRESENTATION` 且通过物理屏判定（`isPhysicalDisplay()`）的屏。物理屏判定分三层：① API 31+ `getDeviceProductInfo()` **非 null 即物理屏，但 null 不等于虚拟屏**（实测 TB322FC 的 HDMI 物理屏该字段为 null，只能正向使用）；② 反射 `Display.getType()`（非公开 SDK API，编译不可用、运行时属 unsupported 灰名单可反射），`TYPE_VIRTUAL`/`TYPE_OVERLAY` 判为虚拟屏；③ 反射被拦截时用公开 API 兜底：虚拟屏恒只有 1 个显示模式，物理屏通常有多个。另一个陷阱：系统录屏的私有虚拟屏不进 `getDisplays()` 但 `DisplayListener.onDisplayAdded` 照常回调，故外接屏判定必须走本枚举复查，不能只看回调 displayId。`MainActivity` 和 `PointerService` 各持有一份实例。`MainActivity` 用它列显示器、选目标显示器（`EXTRA_DISPLAY_ID` 传给服务）；目标显示器被拔出时 `PointerService` 通过 `DisplayListener` 回退到内置屏。外接屏接入期间方向恒发 0，全部断开后立即上报真实旋转（判定同源：`hasExternalDisplay()`）。
 
 ### 其他
 
