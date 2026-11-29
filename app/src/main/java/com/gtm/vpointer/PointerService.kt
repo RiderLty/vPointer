@@ -72,9 +72,9 @@ class PointerService : Service() {
 
     private var isShow = false
 
-    // 实验性实心光标：只影响两件事——是否带 FLAG_NOT_TOUCHABLE、透明度 0.75/1。
-    // 4px 窗口偏移与开关无关，内外屏始终保留。默认关闭，持久化在 CursorIconStore。
-    private var solidCursor = false
+    // 实心光标：只影响两件事——是否带 FLAG_NOT_TOUCHABLE、透明度 0.75/1。
+    // 4px 窗口偏移与开关无关，内外屏始终保留。默认开启，持久化在 CursorIconStore。
+    private var solidCursor = true
 
     // 延迟到 onCreate 创建，失败时可回滚
     private var socket: DatagramSocket? = null

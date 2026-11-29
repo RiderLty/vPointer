@@ -57,20 +57,6 @@ fun DisplaySelectScreen(
             .fillMaxSize()
             .padding(16.dp)
     ) {
-        Text(
-            text = "选择显示器",
-            fontSize = 24.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(bottom = 16.dp)
-        )
-
-        Text(
-            text = "选择要在哪个显示器上显示虚拟光标",
-            fontSize = 14.sp,
-            color = Color.Gray,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
-
         // 方向模式指示：与 PointerService 的外接屏判定同源（displays 已过滤
         // 虚拟显示器，存在非内置屏即接入外接屏、方向恒发 0）
         val externalDisplays = displays.filter { !it.isInternal }
@@ -84,7 +70,7 @@ fun DisplaySelectScreen(
             },
             fontSize = 13.sp,
             color = if (externalDisplays.isNotEmpty()) Color(0xFF2E7D32) else Color.Gray,
-            modifier = Modifier.padding(bottom = 24.dp)
+            modifier = Modifier.padding(bottom = 8.dp)
         )
 
         // 光标样式：预制图标 + 自定义 PNG（在显示器列表上方）
@@ -156,7 +142,7 @@ fun DisplaySelectScreen(
         }
         Spacer(modifier = Modifier.height(12.dp))
 
-        // 实验性开关：默认关闭（保持现有的半透明 + 触摸穿透行为）
+        // 实心光标开关：默认开启（不透明 + 不穿透触摸）
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -172,7 +158,7 @@ fun DisplaySelectScreen(
                     text = if (solidCursor) {
                         "已开启：光标不透明，窗口不再穿透触摸（4px 偏移始终保留）"
                     } else {
-                        "默认关闭：光标半透明并穿透触摸（4px 偏移始终保留）"
+                        "已关闭：光标半透明并穿透触摸（4px 偏移始终保留）"
                     },
                     fontSize = 12.sp,
                     color = Color.Gray

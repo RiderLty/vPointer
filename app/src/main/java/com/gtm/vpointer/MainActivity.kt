@@ -53,8 +53,8 @@ class MainActivity : ComponentActivity() {
     private var selectedCursorId by mutableStateOf(CursorPresets.DEFAULT_ID)
     private var customCursorBitmap by mutableStateOf<Bitmap?>(null)
     private var cursorColor by mutableStateOf(CursorIconStore.NO_COLOR)
-    // 实验性开关：实心光标（不可穿透触摸 + 不透明）
-    private var solidCursor by mutableStateOf(false)
+    // 实心光标（不可穿透触摸 + 不透明），默认开启
+    private var solidCursor by mutableStateOf(true)
 
     // 系统图片选择器：选一张 PNG 作为自定义光标
     private val pickCursorImage =

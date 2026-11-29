@@ -95,18 +95,18 @@ class CursorIconStore(context: Context) :
     }
 
     /**
-     * 实验性实心光标模式：关闭触摸穿透并取消透明度。
+     * 实心光标模式：关闭触摸穿透并取消透明度。
      * 穿透模式要求窗口半透明，光标窗口又需偏移实现穿透，导致点击位置与光标显示错开；
-     * 实心模式用于消除该偏移。默认关闭。
+     * 实心模式用于消除该偏移。默认开启。
      */
     fun isSolidCursorEnabled(): Boolean {
         readableDatabase.query(
             TABLE, arrayOf(COLUMN_VALUE), "$COLUMN_KEY = ?", arrayOf(KEY_SOLID_CURSOR),
             null, null, null
         ).use { c ->
-            if (c.moveToFirst()) return c.getString(0).toBooleanStrictOrNull() ?: false
+            if (c.moveToFirst()) return c.getString(0).toBooleanStrictOrNull() ?: true
         }
-        return false
+        return true
     }
 
     fun setSolidCursorEnabled(enabled: Boolean) {
