@@ -52,6 +52,8 @@ class PortForwarder(
         private const val BUFFER = 8192
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val RESCAN_INTERVAL_MS = 2000L
+        /** vPointer 自身占用的端口，转发监听不得使用（6536 = 宿主显示信息）。 */
+        val RESERVED_PORTS = setOf(6533, 6534, 6535, 6536)
     }
 
     @Volatile private var server: ServerSocket? = null
@@ -75,6 +77,11 @@ class PortForwarder(
     fun start(port: Int) {
         if (running) {
             Log.w(TAG, "start() ignored: already running on :$listenPort")
+            return
+        }
+        if (port in RESERVED_PORTS) {
+            Log.e(TAG, "refuse reserved port :$port")
+            onStatus(Status.ERROR, "端口 $port 被 vPointer 自身占用，请换一个")
             return
         }
         val s = try {

@@ -78,7 +78,9 @@ fun PortForwardScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
-        val portValid = listenPort.toIntOrNull()?.let { it in 1024..65535 } ?: false
+        val portValid = listenPort.toIntOrNull()?.let {
+            it in 1024..65535 && it !in PortForwarder.RESERVED_PORTS
+        } ?: false
 
         if (statusText.isNotEmpty()) {
             val color = when (statusLevel) {

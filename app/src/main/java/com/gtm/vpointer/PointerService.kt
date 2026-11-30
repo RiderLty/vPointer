@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -65,6 +66,17 @@ class PointerService : Service() {
         private const val TCP_STATE_SYNC = 0      // 等待 0x55
         private const val TCP_STATE_HEADER = 1    // 已收到 0x55，等待 0xAA
         private const val TCP_STATE_BODY = 2      // header 完成，读取 9 字节 body
+
+        // 光标/状态链路（App 同时监听 6535 与 6536，板子只连一条）：
+        //   6536（新）：板子发 11B 光标包，App 回 [55 AA][len][cmd][data] 完整状态
+        //              （旋转 + 内置/外接分辨率 + 目标屏），连接后立即发、变化再发、2s 心跳。
+        //   6535（旧）：板子发同样的 11B 光标包，App 回 1 字节方向。
+        // 板子优先连 6536，连不上才回退 6535；旧固件只会连 6535，互不影响。
+        private const val HOST_INFO_PORT = 6536
+        private const val HOST_INFO_BOARD_IP = "192.168.73.1" // Pico 在 USB 网卡上的固定地址
+        private const val HOST_INFO_CMD = 0x01
+        private const val HOST_INFO_VER = 0x01
+        private const val HOST_INFO_HEARTBEAT_MS = 2000L
     }
 
     // 抽象出渲染器：内置屏用 WindowManager 覆盖层，外接屏用 Presentation
@@ -80,6 +92,11 @@ class PointerService : Service() {
     private var socket: DatagramSocket? = null
     private var socket6534: DatagramSocket? = null
     private var serverSocket: ServerSocket? = null
+    // 宿主显示信息通道（可选附加连接）：绑定失败只禁用该功能，不影响光标服务。
+    private var hostInfoServerSocket: ServerSocket? = null
+    private var hostInfoServerStarted = false
+    private data class HostInfoClient(val socket: Socket, val out: OutputStream)
+    private val hostInfoClients = ConcurrentHashMap.newKeySet<HostInfoClient>()
     // 三个端口是否全部绑定成功。绑定失败时 onCreate 已广播 ERROR 并 stopSelf，
     // 但系统仍会回调 onStartCommand/onDestroy，据此避免覆盖错误状态。
     private var portsBound = false
@@ -116,6 +133,7 @@ class PointerService : Service() {
     private var lastY = Int.MIN_VALUE
     private var lastDown = -1
 
+    @Volatile
     private var targetDisplayId = Display.DEFAULT_DISPLAY
     private lateinit var displayManagerHelper: DisplayManagerHelper
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -220,6 +238,20 @@ class PointerService : Service() {
         }
         android.util.Log.d("PointerService", "All ports bound: 6533/6534/6535")
         portsBound = true
+
+        // 宿主显示信息（可选附加连接，App → 板）：best-effort，失败只禁用该功能，
+        // 绝不回滚上面的核心端口。板子在 6536 连上来后立即收到一帧真实分辨率。
+        try {
+            hostInfoServerSocket = ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(HOST_INFO_PORT))
+            }
+            android.util.Log.d("PointerService", "Host info port bound: $HOST_INFO_PORT")
+        } catch (e: Exception) {
+            android.util.Log.w("PointerService",
+                "Host info port $HOST_INFO_PORT bind failed (feature disabled)", e)
+            hostInfoServerSocket = null
+        }
     }
 
     private fun sendStatusBroadcast(status: String, message: String) {
@@ -268,6 +300,8 @@ class PointerService : Service() {
             removeExistingPointer()
             targetDisplayId = displayId
             createFloatingPointer()
+            // 目标屏变化会改变映射输出分辨率，立即通知板子
+            sendHostInfoToAll()
         } else if (renderer == null) {
             android.util.Log.d("PointerService", "renderer is null, creating new one")
             createFloatingPointer()
@@ -280,10 +314,12 @@ class PointerService : Service() {
             startUdpReceiver()
             startBinaryUdpReceiver()
             startTcpServer()
+            startHostInfoServer()
             startDisplayListener()
         }
 
-        sendStatusBroadcast(STATUS_RUNNING, "服务运行中 (6533/6534/6535)")
+        val hostInfoSuffix = if (hostInfoServerSocket != null) "/6536" else ""
+        sendStatusBroadcast(STATUS_RUNNING, "服务运行中 (6533/6534/6535$hostInfoSuffix)")
         android.util.Log.d("PointerService", "onStartCommand completed, returning START_STICKY")
         return START_STICKY
     }
@@ -342,6 +378,8 @@ class PointerService : Service() {
                     android.util.Log.d("PointerService", "External display connected, orientation forced to 0")
                     sendDeviceOrientation(Surface.ROTATION_0)
                 }
+                // 外接屏接入/分辨率变化 -> 立即把显示信息同步给板子
+                sendHostInfoToAll()
             }
 
             override fun onDisplayRemoved(displayId: Int) {
@@ -351,6 +389,7 @@ class PointerService : Service() {
                         removeExistingPointer()
                         targetDisplayId = Display.DEFAULT_DISPLAY
                         createFloatingPointer()
+                        sendHostInfoToAll()
                     }
                 }
                 // 重新枚举判定（可能与内置屏并存多个外接屏，最后一个拔出才算断开；
@@ -362,6 +401,7 @@ class PointerService : Service() {
                     android.util.Log.d("PointerService", "External displays all removed, reporting real rotation=$rotation")
                     sendDeviceOrientation(rotation)
                 }
+                sendHostInfoToAll()
             }
 
             override fun onDisplayChanged(displayId: Int) {
@@ -379,6 +419,8 @@ class PointerService : Service() {
                         }
                     }
                 }
+                // 外接屏模式/分辨率变化也会走到这里
+                sendHostInfoToAll()
             }
         }
         val displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
@@ -493,6 +535,24 @@ class PointerService : Service() {
     private suspend fun handleTcpClient(clientSocket: Socket) {
         val remote = clientSocket.remoteSocketAddress
         try {
+            handleCursorStream(clientSocket, "TCP:6535")
+        } finally {
+            tcpClients.remove(clientSocket.getOutputStream())
+            android.util.Log.d("PointerService", "TCP:6535 $remote cleaned up, remaining=${tcpClients.size}")
+            try { clientSocket.close() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * 11 字节光标包解析（6535 与 6536 共用）：
+     *   55 AA | x int32 LE | y int32 LE | state u8
+     *
+     * 6536 上板子发的是同一套光标包，只是反方向（App → 板）换成完整状态帧。
+     * 这样板子无论落在哪个端口，光标链路都不需要两套实现。
+     */
+    private suspend fun handleCursorStream(clientSocket: Socket, label: String) {
+        val remote = clientSocket.remoteSocketAddress
+        try {
             val input = clientSocket.getInputStream()
             val body = ByteArray(9)
             var packetCount = 0
@@ -503,7 +563,7 @@ class PointerService : Service() {
             while (true) {
                 val b = input.read()
                 if (b == -1) {
-                    android.util.Log.d("PointerService", "TCP:6535 $remote EOF")
+                    android.util.Log.d("PointerService", "$label $remote EOF")
                     break
                 }
 
@@ -520,7 +580,7 @@ class PointerService : Service() {
                             // 0x55 可能是下一个包的开头，保持 HEADER 状态
                         } else {
                             syncMissCount++
-                            android.util.Log.d("PointerService", "TCP:6535 $remote sync miss #$syncMissCount, got 0x%02X after 0x55".format(b))
+                            android.util.Log.d("PointerService", "$label $remote sync miss #$syncMissCount, got 0x%02X after 0x55".format(b))
                             state = TCP_STATE_SYNC
                         }
                     }
@@ -538,7 +598,7 @@ class PointerService : Service() {
                             val show = st and 0x01
                             val down = (st shr 1) and 0x01
                             val hexDump = body.joinToString(" ") { "%02X".format(it) }
-                            android.util.Log.d("PointerService", "TCP:6535 $remote #$packetCount hex=[$hexDump] x=$x y=$y state=0x%02X show=$show down=$down".format(st))
+                            android.util.Log.d("PointerService", "$label $remote #$packetCount hex=[$hexDump] x=$x y=$y state=0x%02X show=$show down=$down".format(st))
 
                             Handler(Looper.getMainLooper()).post {
                                 handlePointer(x, y, show, down)
@@ -547,13 +607,9 @@ class PointerService : Service() {
                     }
                 }
             }
-            android.util.Log.d("PointerService", "TCP:6535 $remote stream ended, packets=$packetCount syncMisses=$syncMissCount")
+            android.util.Log.d("PointerService", "$label $remote stream ended, packets=$packetCount syncMisses=$syncMissCount")
         } catch (e: Exception) {
-            android.util.Log.d("PointerService", "TCP:6535 $remote disconnected: ${e.javaClass.simpleName}: ${e.message}")
-        } finally {
-            tcpClients.remove(clientSocket.getOutputStream())
-            android.util.Log.d("PointerService", "TCP:6535 $remote cleaned up, remaining=${tcpClients.size}")
-            try { clientSocket.close() } catch (_: Exception) {}
+            android.util.Log.d("PointerService", "$label $remote disconnected: ${e.javaClass.simpleName}: ${e.message}")
         }
     }
 
@@ -573,6 +629,145 @@ class PointerService : Service() {
             android.util.Log.d("PointerService", "TCP:6535 sent orientation=$rotation byte=0x%02X".format(orientationByte.toInt() and 0xFF))
         } catch (e: Exception) {
             android.util.Log.w("PointerService", "TCP:6535 send orientation failed: ${e.message}")
+        }
+    }
+
+    // ---- 光标/状态链路（端口 6536，新协议；6535 为旧协议回退）----
+    //
+    // 板子优先连 6536（新）、失败才连 6535（旧）。6536 上双向：
+    //   板子 → App：11 字节光标包（与 6535 相同）
+    //   App → 板子：[55 AA][len][cmd][data] 完整状态帧（旋转 + 内/外屏信息）
+    // 板端据此自动覆盖映射输出分辨率并更新旋转，用户无需手填「外接屏幕分辨率」。
+    private fun startHostInfoServer() {
+        if (hostInfoServerStarted) return
+        hostInfoServerStarted = true
+
+        // 2s 心跳：显示信息是幂等快照，丢帧由下一次补上；板端 10s 无新快照
+        // 会自动回落槽位配置值（旧固件/App 被杀场景）。
+        serviceScope.launch {
+            while (true) {
+                delay(HOST_INFO_HEARTBEAT_MS)
+                sendHostInfoToAll()
+            }
+        }
+
+        val srv = hostInfoServerSocket ?: return
+        serviceScope.launch {
+            while (true) {
+                val client = try {
+                    srv.accept()
+                } catch (e: Exception) {
+                    if (srv.isClosed) break
+                    android.util.Log.e("PointerService", "Host info accept error", e)
+                    continue
+                }
+                val remote = client.inetAddress?.hostAddress
+                if (remote != HOST_INFO_BOARD_IP) {
+                    android.util.Log.w("PointerService", "Host info reject remote=$remote")
+                    try { client.close() } catch (_: Exception) {}
+                    continue
+                }
+                client.tcpNoDelay = true
+                val c = HostInfoClient(client, client.getOutputStream())
+                hostInfoClients.add(c)
+                android.util.Log.d("PointerService", "Host info client connected: $remote")
+                sendHostInfo(c)
+
+                // 6536 同时承载板子 → App 的 11 字节光标包；与 6535 共用解析器。
+                serviceScope.launch {
+                    try {
+                        handleCursorStream(client, "TCP:6536")
+                    } finally {
+                        hostInfoClients.remove(c)
+                        try { client.close() } catch (_: Exception) {}
+                        android.util.Log.d("PointerService", "Host info client disconnected")
+                    }
+                }
+            }
+        }
+    }
+
+    /** 构造 HOST_INFO v1 帧；内置屏信息无效时返回 null（板端会忽略该帧）。 */
+    private fun buildHostInfoFrame(): ByteArray? {
+        val displays = displayManagerHelper.getAllDisplays()
+        val internal = displays.firstOrNull { it.isInternal }
+        val externals = displays.filter { !it.isInternal }
+        // 光标目标屏是外接时优先报它；否则报第一个外接屏（HUD 展示用）
+        val targetExternal = externals.firstOrNull { it.displayId == targetDisplayId }
+        val external = targetExternal ?: externals.firstOrNull()
+
+        // 内置屏按「当前生效方向」给出：与状态帧里的 rotation 同源（外接屏接入
+        // 期间 effectiveRotation 恒为 0，不做交换）。6535 的 contain 在旋转之前
+        // 执行，输出尺寸必须与截图内容处于同一坐标系，否则横屏时会按竖屏比例缩放。
+        var iw = (internal?.width ?: 0).coerceIn(0, 65535)
+        var ih = (internal?.height ?: 0).coerceIn(0, 65535)
+        val rotation = effectiveRotation()
+        if (rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270) {
+            val t = iw
+            iw = ih
+            ih = t
+        }
+        val rotByte = when (rotation) {
+            Surface.ROTATION_90 -> 0x01
+            Surface.ROTATION_180 -> 0x02
+            Surface.ROTATION_270 -> 0x03
+            else -> 0x00
+        }
+        val ew = (external?.width ?: 0).coerceIn(0, 65535)
+        val eh = (external?.height ?: 0).coerceIn(0, 65535)
+        if (iw == 0 || ih == 0) return null
+
+        var flags = 0
+        if (external != null && ew > 0 && eh > 0) flags = flags or 0x01
+        if (targetExternal != null) flags = flags or 0x02
+
+        // 完整状态：版本 + flags + 旋转 + 内置/外接分辨率。每次都是全量快照，
+        // 板子按幂等覆盖，不依赖前后帧的增量。
+        val dataLen = 11
+        val frame = ByteArray(4 + dataLen)   // 55 AA len cmd + data
+        frame[0] = 0x55.toByte()
+        frame[1] = 0xAA.toByte()
+        frame[2] = (1 + dataLen).toByte()    // len = cmd + data
+        frame[3] = HOST_INFO_CMD.toByte()
+        frame[4] = HOST_INFO_VER.toByte()
+        frame[5] = flags.toByte()
+        frame[6] = rotByte.toByte()
+        putU16Le(frame, 7, iw)               // 内置宽高（当前生效方向）
+        putU16Le(frame, 9, ih)
+        putU16Le(frame, 11, ew)              // 外接宽高（模式分辨率；无外接为 0）
+        putU16Le(frame, 13, eh)
+        return frame
+    }
+
+    private fun putU16Le(b: ByteArray, off: Int, v: Int) {
+        b[off] = (v and 0xFF).toByte()
+        b[off + 1] = ((v shr 8) and 0xFF).toByte()
+    }
+
+    private fun sendHostInfo(c: HostInfoClient) {
+        val frame = buildHostInfoFrame() ?: return
+        writeHostInfo(c, frame)
+    }
+
+    private fun sendHostInfoToAll() {
+        if (hostInfoClients.isEmpty()) return
+        // 显示回调在主线程；枚举显示器与 socket 写入都放到 IO，避免卡 UI。
+        serviceScope.launch {
+            if (hostInfoClients.isEmpty()) return@launch
+            val frame = buildHostInfoFrame() ?: return@launch
+            for (c in hostInfoClients) writeHostInfo(c, frame)
+        }
+    }
+
+    private fun writeHostInfo(c: HostInfoClient, frame: ByteArray) {
+        try {
+            synchronized(c.out) {
+                c.out.write(frame)
+                c.out.flush()
+            }
+        } catch (e: Exception) {
+            hostInfoClients.remove(c)
+            try { c.socket.close() } catch (_: Exception) {}
         }
     }
 
@@ -711,6 +906,9 @@ class PointerService : Service() {
         serverSocket?.close(); serverSocket = null
         tcpClients.forEach { try { it.close() } catch (_: Exception) {} }
         tcpClients.clear()
+        hostInfoServerSocket?.close(); hostInfoServerSocket = null
+        hostInfoClients.forEach { try { it.socket.close() } catch (_: Exception) {} }
+        hostInfoClients.clear()
         displayListener?.let {
             val displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             displayManager.unregisterDisplayListener(it)

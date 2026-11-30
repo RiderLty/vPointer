@@ -31,10 +31,17 @@ Android 应用（Kotlin + Jetpack Compose，单模块 `:app`），在安卓设�
 
 onCreate 时一次性绑定 UDP 6533、UDP 6534、TCP 6535 三个端口，任一失败全部回滚并 `stopSelf()`（端口冲突是常见启动失败原因）。三个接收器使用跟随服务生命周期取消的 IO 协程收包、解析，再 `Handler(mainLooper).post { handlePointer(x, y, show, down) }` 切回主线程驱动渲染器。
 
-- **协议**：6533 文本 `x,y,show,down,0\n`；6534 二进制 `vmouse_t` 9 字节小端（int32 x + int32 y + uint8 state，bit0=show，bit1=down）；6535 TCP 11 字节（header `0x55 0xAA` + 9 字节 vmouse_t），header 用三态状态机逐字节滑动同步。TCP 连接建立时立即回发 1 字节屏幕方向，旋转时主动推送；`down` 期间方向上报节流到 1Hz（用 `DisplayListener` 兜底防漏发，勿移除）。
+- **协议**：6533 文本 `x,y,show,down,0\n`；6534 二进制 `vmouse_t` 9 字节小端（int32 x + int32 y + uint8 state，bit0=show，bit1=down）。TCP 有两条并列协议，**板子只连其中一条**：6535 旧协议（11B 光标 + 连接后立即回 1 字节方向，旋转时推送，`down` 期间 1Hz 节流）；6536 新协议（同样 11B 光标，回完整状态帧：旋转 + 内/外屏分辨率 + 目标屏）。板子**优先连 6536**，连不上立即回退 6535；两者都失败则 2s 后重新从 6536 开始，已连接链路断开后仍优先 6536。6535/6536 的光标解析共用 `handleCursorStream()`。
 - **旋转检测刻意不用传感器**：方向上报靠 `startDisplayListener()` 里 `DisplayManager.DisplayListener.onDisplayChanged`（旋转会改 default display 的 rotation 属性）。勿改回 `OrientationEventListener`——它会持续占用加速度计（实测 5Hz、服务常驻期间全天开启）并每 200ms 唤醒 CPU 做 `getDeviceRotation()`，是显著的常驻耗电。
 - **`handlePointer` 有坐标/按下去重**（`lastX/lastY/lastDown`，`removeExistingPointer()` 里重置）：坐标或按下状态未变时跳过 `setPosition`/`setScale`（binder IPC）。新增路径注意保持去重语义，否则高频重复发包会引入不必要的系统调用。
 - **坐标是绝对像素值**，相对目标显示器分辨率；渲染器只做位移，不做坐标系换算。
+- **新协议（TCP 6536，优先）**：开发板优先连 6536；连上后双向：板子发 11B 光标包，
+  App 回 `[55 AA][len][cmd][data]` 完整状态帧（cmd 0x01：ver、flags、rot、内置/外接分辨率；
+  内置屏按当前生效方向给出，外接屏为模式分辨率）。连接后立即发、显示/目标屏变化再发、
+  每 2s 心跳；板端据此更新旋转并自动覆盖映射输出分辨率（用户不必手填「外接屏幕分辨率」），
+  10s 无心跳回落设备配置。6536 连不上时板子回退 6535 旧协议（1 字节方向）；
+  旧固件只会连 6535，任意新旧组合互不影响。端口绑定/监听失败只影响对应协议，
+  不影响光标服务；端口转发监听需避开 6533/6534/6535/6536。
 
 ### 渲染器抽象（PointerService 内部）
 
