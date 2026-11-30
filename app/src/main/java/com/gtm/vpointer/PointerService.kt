@@ -97,6 +97,8 @@ class PointerService : Service() {
     private var hostInfoServerStarted = false
     private data class HostInfoClient(val socket: Socket, val out: OutputStream)
     private val hostInfoClients = ConcurrentHashMap.newKeySet<HostInfoClient>()
+    // 最近一次打印的帧描述（只在内容变化时打 logcat，避免 2s 心跳刷屏）
+    private var lastHostInfoLog: String? = null
     // 三个端口是否全部绑定成功。绑定失败时 onCreate 已广播 ERROR 并 stopSelf，
     // 但系统仍会回调 onStartCommand/onDestroy，据此避免覆盖错误状态。
     private var portsBound = false
@@ -736,6 +738,16 @@ class PointerService : Service() {
         putU16Le(frame, 9, ih)
         putU16Le(frame, 11, ew)              // 外接宽高（模式分辨率；无外接为 0）
         putU16Le(frame, 13, eh)
+        val displayList = displays.joinToString("; ") {
+            "id=${it.displayId} name=${it.name} ${it.width}x${it.height} " +
+                "internal=${it.isInternal}"
+        }
+        val desc = "int=${iw}x${ih} ext=${ew}x${eh} flags=$flags rot=$rotByte " +
+                   "target=$targetDisplayId targetExt=$targetExternal displays=[$displayList]"
+        if (desc != lastHostInfoLog) {
+            lastHostInfoLog = desc
+            android.util.Log.d("PointerService", "Host info frame: $desc")
+        }
         return frame
     }
 
