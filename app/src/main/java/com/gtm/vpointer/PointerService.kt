@@ -971,7 +971,7 @@ class PointerService : Service() {
 
     private fun fade(view: View, to: Float) {
         val animator = ObjectAnimator.ofFloat(view, "alpha", view.alpha, to)
-        animator.duration = 200
+        animator.duration = 0
         animator.start()
     }
 
