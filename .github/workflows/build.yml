@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*' 
+  # 手动触发（gh workflow run build.yml --ref <分支>）：只构建 + 上传 APK 为 Actions 产物，
+  # 不创建 Release——给待测构建用，避免把未验证的包发成公开的最新版本。
+  workflow_dispatch:
 
 jobs:
   build:
@@ -31,7 +34,7 @@ jobs:
           -e KEY_ALIAS="${{ secrets.ANDROID_KEY_ALIAS }}" \
           -e KEY_PASSWORD="${{ secrets.ANDROID_KEY_PASSWORD }}" \
           riderlty/vpoint-builder \
-          gradle assembleRelease
+          gradle test assembleRelease
           
     - name: Get current date
       id: date
@@ -50,7 +53,14 @@ jobs:
           fi
         done
 
+    - name: Upload APK artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: vPoint-${{ steps.date.outputs.date }}-${{ github.sha }}
+        path: ${{ env.new_apk_path }}
+
     - name: Create Release
+      if: startsWith(github.ref, 'refs/tags/')
       uses: softprops/action-gh-release@v1
       with:
         tag_name: ${{ github.ref_name }} 
