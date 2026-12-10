@@ -57,15 +57,16 @@ class PointerService : Service() {
         const val ACTION_UPDATE_SOLID_CURSOR = "com.gtm.vpointer.UPDATE_SOLID_CURSOR"
         const val EXTRA_SOLID_CURSOR = "solid_cursor"
 
+        // 开发板 USB 直连接口插入（UsbAttachActivity 转发）：服务已在跑时只重连 USB，
+        // 不动目标显示器等其它状态
+        const val ACTION_USB_ATTACHED = "com.gtm.vpointer.USB_ATTACHED"
+
         // 光标窗口相对坐标的固定偏移，内外屏一致、始终生效：
         // 触摸点落在光标窗口之外，点击才能穿透到下方应用
         // （部分 ROM 上 Presentation 的 DecorView 不认 FLAG_NOT_TOUCHABLE）。
         private const val CURSOR_OFFSET_PX = 4
 
-        // TCP header 同步状态机
-        private const val TCP_STATE_SYNC = 0      // 等待 0x55
-        private const val TCP_STATE_HEADER = 1    // 已收到 0x55，等待 0xAA
-        private const val TCP_STATE_BODY = 2      // header 完成，读取 9 字节 body
+        // 11B 光标包的组帧状态机在 CursorPacketParser（TCP 与 USB 直连共用）
 
         // 光标/状态链路（App 同时监听 6535 与 6536，板子只连一条）：
         //   6536（新）：板子发 11B 光标包，App 回 [55 AA][len][cmd][data] 完整状态
@@ -127,6 +128,11 @@ class PointerService : Service() {
 
     // 所有网络协程跟随服务生命周期，避免服务停止后 GlobalScope 继续存活。
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // 开发板原生口 USB 直连（与 TCP 6536 同协议，不依赖网卡）。两条承载互不排斥：
+    // 板子同时往两边发同一包光标，handlePointer 的去重吃掉重复。
+    private var usbLink: UsbLinkTransport? = null
 
     // handlePointer 去重：坐标/按下状态未变化时跳过窗口更新（binder IPC），
     // 控制端重复发包（可达 250Hz）时避免每包都调用 updateViewLayout。
@@ -288,6 +294,13 @@ class PointerService : Service() {
             return START_STICKY
         }
 
+        // USB 直连接口插入：服务已在运行时只重连 USB；首次由它拉起时走下面的正常启动流程
+        // （没有显示器参数 → 内置屏）
+        if (intent?.action == ACTION_USB_ATTACHED && receiversStarted) {
+            usbLink?.tryConnect()
+            return START_STICKY
+        }
+
         val displayId = intent?.getIntExtra(MainActivity.EXTRA_DISPLAY_ID, Display.DEFAULT_DISPLAY)
             ?: Display.DEFAULT_DISPLAY
         // 启动参数显式携带模式时以它为准；否则沿用 onCreate 读到的持久化设置
@@ -318,6 +331,7 @@ class PointerService : Service() {
             startTcpServer()
             startHostInfoServer()
             startDisplayListener()
+            startUsbLink()
         }
 
         val hostInfoSuffix = if (hostInfoServerSocket != null) "/6536" else ""
@@ -554,65 +568,33 @@ class PointerService : Service() {
      */
     private suspend fun handleCursorStream(clientSocket: Socket, label: String) {
         val remote = clientSocket.remoteSocketAddress
+        val parser = CursorPacketParser { x, y, show, down ->
+            mainHandler.post { handlePointer(x, y, show, down) }
+        }
         try {
             val input = clientSocket.getInputStream()
-            val body = ByteArray(9)
-            var packetCount = 0
-            var syncMissCount = 0
-            var state = TCP_STATE_SYNC
-            var bodyOffset = 0
-
             while (true) {
                 val b = input.read()
                 if (b == -1) {
                     android.util.Log.d("PointerService", "$label $remote EOF")
                     break
                 }
-
-                when (state) {
-                    TCP_STATE_SYNC -> {
-                        if (b == 0x55) state = TCP_STATE_HEADER
-                        // 不是 0x55 就继续等，不做任何操作
-                    }
-                    TCP_STATE_HEADER -> {
-                        if (b == 0xAA) {
-                            state = TCP_STATE_BODY
-                            bodyOffset = 0
-                        } else if (b == 0x55) {
-                            // 0x55 可能是下一个包的开头，保持 HEADER 状态
-                        } else {
-                            syncMissCount++
-                            android.util.Log.d("PointerService", "$label $remote sync miss #$syncMissCount, got 0x%02X after 0x55".format(b))
-                            state = TCP_STATE_SYNC
-                        }
-                    }
-                    TCP_STATE_BODY -> {
-                        body[bodyOffset++] = b.toByte()
-                        if (bodyOffset >= 9) {
-                            // 完整包收到
-                            state = TCP_STATE_SYNC
-                            packetCount++
-
-                            val bb = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN)
-                            val x = bb.getInt()
-                            val y = bb.getInt()
-                            val st = bb.get().toInt() and 0xFF
-                            val show = st and 0x01
-                            val down = (st shr 1) and 0x01
-                            val hexDump = body.joinToString(" ") { "%02X".format(it) }
-                            android.util.Log.d("PointerService", "$label $remote #$packetCount hex=[$hexDump] x=$x y=$y state=0x%02X show=$show down=$down".format(st))
-
-                            Handler(Looper.getMainLooper()).post {
-                                handlePointer(x, y, show, down)
-                            }
-                        }
-                    }
-                }
+                parser.feed(b)
             }
-            android.util.Log.d("PointerService", "$label $remote stream ended, packets=$packetCount syncMisses=$syncMissCount")
+            android.util.Log.d("PointerService", "$label $remote stream ended, packets=${parser.packets} syncMisses=${parser.syncMisses}")
         } catch (e: Exception) {
             android.util.Log.d("PointerService", "$label $remote disconnected: ${e.javaClass.simpleName}: ${e.message}")
         }
+    }
+
+    // ---- 开发板 USB 直连（原生口 vendor 接口，见 UsbLinkTransport）----
+    private fun startUsbLink() {
+        if (usbLink != null) return
+        usbLink = UsbLinkTransport(
+            this,
+            onPointer = { x, y, show, down -> mainHandler.post { handlePointer(x, y, show, down) } },
+            initialFrame = { buildHostInfoFrame() },
+        ).also { it.start() }
     }
 
     private fun sendTcpOrientation(output: OutputStream) {
@@ -762,12 +744,14 @@ class PointerService : Service() {
     }
 
     private fun sendHostInfoToAll() {
-        if (hostInfoClients.isEmpty()) return
-        // 显示回调在主线程；枚举显示器与 socket 写入都放到 IO，避免卡 UI。
+        val usb = usbLink?.takeIf { it.isConnected }
+        if (hostInfoClients.isEmpty() && usb == null) return
+        // 显示回调在主线程；枚举显示器、socket / USB 写入都放到 IO，避免卡 UI。
         serviceScope.launch {
-            if (hostInfoClients.isEmpty()) return@launch
             val frame = buildHostInfoFrame() ?: return@launch
             for (c in hostInfoClients) writeHostInfo(c, frame)
+            // USB 直连：同一帧。板端 10s 收不到任何 OUT 字节就停止写光标，2s 心跳维持通道
+            usb?.send(frame)
         }
     }
 
@@ -926,6 +910,7 @@ class PointerService : Service() {
             displayManager.unregisterDisplayListener(it)
         }
         displayListener = null
+        usbLink?.stop(); usbLink = null
         serviceScope.cancel()
         // 端口绑定失败时已在 onCreate 广播 ERROR，不应再覆盖为 STOPPED
         if (portsBound) {

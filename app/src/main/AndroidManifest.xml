@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
+    <!-- 开发板 USB 直连（原生口 vendor bulk 接口）；非必需，无 USB Host 的设备照常安装 -->
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+
     <!-- API 30+ 包可见性：查询能处理 http 链接的应用（用于在 ROM 把默认处理器
          劫持到应用商店时，显式挑选浏览器打开转发页的访问地址） -->
     <queries>
@@ -36,6 +39,22 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+
+        <!-- 开发板 USB 直连接口插入：系统按 device_filter（只看接口类）拉起，
+             勾选「始终允许」后再插入不再弹授权框。无界面，转发给 PointerService 后立即结束 -->
+        <activity
+            android:name=".UsbAttachActivity"
+            android:exported="true"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
         </activity>
 
         <service

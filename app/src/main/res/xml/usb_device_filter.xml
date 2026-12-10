@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 开发板 USB 直连接口：只按接口类匹配（class 0xFF / subclass 0x56 / protocol 0x50），
+     不写 vendor-id / product-id / 字符串——开发板的 USB 身份用户可改，写死就识别不到了。 -->
+<resources>
+    <usb-device class="255" subclass="86" protocol="80" />
+</resources>
